@@ -1,0 +1,384 @@
+"""
+==============================================================================
+MÓDULO 1 — Espesor mínimo y grilla de análisis
+Software de diseño de losas macizas bidireccionales
+Referencia: ACI 318-25, Sección 8.3 y 8.10
+==============================================================================
+AUTOR  : (tu nombre)
+FECHA  : 2025
+==============================================================================
+
+CONCEPTOS CLAVE PARA ENTENDER ESTE MÓDULO:
+-------------------------------------------
+* ln_x, ln_y  → Luz LIBRE en cada dirección (de cara a cara de vigas o columnas)
+* β           → Relación de aspecto del panel = ln_x / ln_y  (siempre ≥ 1, la
+                 convención es que X es la dirección larga)
+* αfm         → Promedio de rigideces relativas viga/losa en los 4 bordes del
+                 panel. Controla cuál fórmula de la Tabla 8.3.1.2 aplica.
+* h           → Espesor de la losa (lo que queremos calcular)
+
+TABLA 8.3.1.2 DEL ACI 318-25 (losas con vigas en todos los bordes):
+--------------------------------------------------------------------
+  Caso 1: αfm ≤ 0.2           → usar límites de losas sin vigas (§8.3.1.1)
+  Caso 2: 0.2 < αfm < 2.0    → h = ln·(0.8 + fy/1400) / (36 + 5β·(αfm−0.2))
+  Caso 3: αfm ≥ 2.0           → h = ln·(0.8 + fy/1400) / (36 + 9β)
+  En todos los casos: h ≥ 125 mm
+
+==============================================================================
+"""
+
+# ── IMPORTACIONES ─────────────────────────────────────────────────────────────
+# math: para operaciones matemáticas básicas
+import math
+
+
+# ==============================================================================
+# CLASE 1: Panel — representa un panel rectangular de la losa
+# ==============================================================================
+class Panel:
+    """
+    Almacena las dimensiones y propiedades de UN panel de la losa.
+
+    Un panel es el rectángulo formado entre cuatro apoyos (columnas o vigas).
+    Si tienes una losa de 3x3 vanos, tendrás 9 paneles.
+
+    Parámetros
+    ----------
+    ln_x : float
+        Luz libre en dirección X (metros). Dirección horizontal.
+    ln_y : float
+        Luz libre en dirección Y (metros). Dirección vertical.
+    fy   : float
+        Resistencia a la fluencia del acero (MPa). Típico: 420 MPa.
+    alfa_fm : float
+        Promedio de αf en los 4 bordes del panel.
+        αf = (EI)_viga / (EI)_losa para cada viga de borde.
+        Si no hay vigas → αfm = 0.
+    nombre : str
+        Etiqueta del panel, ej: "Panel(1,1)".
+    """
+
+    def __init__(self, ln_x: float, ln_y: float, fy: float,
+                 alfa_fm: float, nombre: str = "Panel"):
+        # ── Validaciones de entrada ────────────────────────────────────────
+        if ln_x <= 0 or ln_y <= 0:
+            raise ValueError("Las luces ln_x y ln_y deben ser positivas.")
+        if fy <= 0:
+            raise ValueError("fy debe ser positivo.")
+        if alfa_fm < 0:
+            raise ValueError("alfa_fm no puede ser negativo.")
+
+        # ── Guardar atributos ──────────────────────────────────────────────
+        self.nombre  = nombre
+        self.ln_x    = ln_x          # metros
+        self.ln_y    = ln_y          # metros
+        self.fy      = fy            # MPa
+        self.alfa_fm = alfa_fm
+
+        # β siempre ≥ 1: la dirección larga es siempre X
+        # Si el usuario puso ln_y > ln_x, igual funciona porque usamos
+        # el lado largo como numerador de β.
+        self.ln_largo  = max(ln_x, ln_y)   # luz libre del lado largo (m)
+        self.ln_corto  = min(ln_x, ln_y)   # luz libre del lado corto (m)
+        self.beta      = self.ln_largo / self.ln_corto   # siempre ≥ 1
+
+    def __repr__(self):
+        return (f"Panel('{self.nombre}', ln_x={self.ln_x}m, ln_y={self.ln_y}m, "
+                f"fy={self.fy}MPa, αfm={self.alfa_fm})")
+
+
+# ==============================================================================
+# CLASE 2: EspesorMinimo — calcula h según ACI 318-25 §8.3
+# ==============================================================================
+class EspesorMinimo:
+    """
+    Calcula el espesor mínimo de losa con vigas en todos los bordes.
+    Referencia: ACI 318-25, Tabla 8.3.1.2.
+
+    Uso básico
+    ----------
+    >>> panel = Panel(ln_x=5.0, ln_y=4.0, fy=420, alfa_fm=1.5)
+    >>> calc  = EspesorMinimo(panel)
+    >>> res   = calc.calcular()
+    >>> print(res)
+    """
+
+    # Constante: mínimo absoluto de espesor (mm) — ACI 318-25 §8.3.1.2
+    H_MIN_ABSOLUTO_mm = 125.0
+
+    def __init__(self, panel: Panel):
+        self.panel = panel
+
+    # ── Método principal ───────────────────────────────────────────────────
+    def calcular(self) -> dict:
+        """
+        Ejecuta el cálculo de espesor mínimo.
+
+        Retorna
+        -------
+        dict con las claves:
+            h_calc_mm    : float  → espesor calculado por fórmula (mm)
+            h_min_mm     : float  → espesor mínimo adoptado (mm) ≥ 125
+            caso_aci     : str    → cuál caso de la Tabla 8.3.1.2 controló
+            articulo     : str    → referencia exacta del ACI
+            beta         : float  → relación de aspecto usada
+            h_adoptado_mm: float  → espesor redondeado a múltiplo de 5 mm
+        """
+        p = self.panel
+
+        # Elegir cuál fórmula aplica según αfm
+        if p.alfa_fm <= 0.2:
+            # Caso 1: αfm muy bajo → vigas no aportan rigidez significativa
+            # ACI remite a la Tabla 8.3.1.1 (losas sin vigas)
+            # Usamos el valor más conservador: ln/30 para losas planas
+            h_calc = (p.ln_largo * 1000) / 30.0   # convertir m → mm
+            caso   = "Caso 1: αfm ≤ 0.2 (sin efecto de vigas)"
+            art    = "ACI 318-25 §8.3.1.1 (Tabla 8.3.1.1)"
+
+        elif p.alfa_fm < 2.0:
+            # Caso 2: vigas con rigidez intermedia
+            # h = ln · (0.8 + fy/1400) / (36 + 5β·(αfm − 0.2))
+            numerador   = (p.ln_largo * 1000) * (0.8 + p.fy / 1400.0)
+            denominador = 36.0 + 5.0 * p.beta * (p.alfa_fm - 0.2)
+            h_calc      = numerador / denominador
+            caso        = "Caso 2: 0.2 < αfm < 2.0"
+            art         = "ACI 318-25 §8.3.1.2 Ec.(a)"
+
+        else:
+            # Caso 3: vigas rígidas — máximo beneficio
+            # h = ln · (0.8 + fy/1400) / (36 + 9β)
+            numerador   = (p.ln_largo * 1000) * (0.8 + p.fy / 1400.0)
+            denominador = 36.0 + 9.0 * p.beta
+            h_calc      = numerador / denominador
+            caso        = "Caso 3: αfm ≥ 2.0"
+            art         = "ACI 318-25 §8.3.1.2 Ec.(b)"
+
+        # Aplicar mínimo absoluto de 125 mm
+        h_min = max(h_calc, self.H_MIN_ABSOLUTO_mm)
+
+        # Redondear al próximo múltiplo de 5 mm (práctica constructiva)
+        h_adoptado = self._redondear_a_multiplo(h_min, multiplo=5)
+
+        return {
+            "h_calc_mm"    : round(h_calc, 1),
+            "h_min_mm"     : round(h_min, 1),
+            "h_adoptado_mm": h_adoptado,
+            "caso_aci"     : caso,
+            "articulo"     : art,
+            "beta"         : round(p.beta, 3),
+            "ln_largo_m"   : p.ln_largo,
+            "alfa_fm"      : p.alfa_fm,
+        }
+
+    @staticmethod
+    def _redondear_a_multiplo(valor: float, multiplo: int = 5) -> float:
+        """Redondea 'valor' al siguiente múltiplo de 'multiplo'. Ej: 173 → 175."""
+        return math.ceil(valor / multiplo) * multiplo
+
+    def reporte(self) -> str:
+        """Imprime un resumen legible del cálculo."""
+        r = self.calcular()
+        linea = "─" * 55
+        return (
+            f"\n{linea}\n"
+            f"  MÓDULO 1 — Espesor mínimo de losa\n"
+            f"  Panel: {self.panel.nombre}\n"
+            f"{linea}\n"
+            f"  Luz libre larga (ln)  : {r['ln_largo_m']:.2f} m\n"
+            f"  Relación β (ln_x/ln_y): {r['beta']:.3f}\n"
+            f"  αfm (promedio vigas)  : {r['alfa_fm']:.2f}\n"
+            f"  fy                    : {self.panel.fy} MPa\n"
+            f"{linea}\n"
+            f"  Caso ACI aplicado     : {r['caso_aci']}\n"
+            f"  Artículo              : {r['articulo']}\n"
+            f"{linea}\n"
+            f"  h calculado           : {r['h_calc_mm']} mm\n"
+            f"  h mínimo (≥125 mm)    : {r['h_min_mm']} mm\n"
+            f"  h ADOPTADO (×5 mm)    : {r['h_adoptado_mm']} mm  ← usar este\n"
+            f"{linea}\n"
+        )
+
+
+# ==============================================================================
+# CLASE 3: GrillaAnalisis — genera la grilla de franjas para DDM/EFM
+# ==============================================================================
+class GrillaAnalisis:
+    """
+    Genera la grilla de análisis de una losa bidireccional con múltiples paneles.
+
+    La grilla define:
+    - Ejes de columnas en X e Y
+    - Franjas de columna (column strip): ancho = min(l2/4, l1/4)  en cada lado
+    - Franjas de medio (middle strip): el resto entre franjas de columna
+
+    Esta información la usan DDM, EFM y FEM después.
+
+    Parámetros
+    ----------
+    luces_x : list[float]
+        Lista de luces de centro a centro de apoyos en X (metros).
+        Ej: [5.0, 5.0, 6.0] → 3 vanos en X.
+    luces_y : list[float]
+        Lista de luces de centro a centro de apoyos en Y (metros).
+    recubrimiento_columna_x : float
+        Dimensión de columna o viga en dirección X para calcular ln (metros).
+    recubrimiento_columna_y : float
+        Dimensión de columna o viga en dirección Y para calcular ln (metros).
+    """
+
+    def __init__(self, luces_x: list, luces_y: list,
+                 dim_apoyo_x: float = 0.40,
+                 dim_apoyo_y: float = 0.40):
+        if not luces_x or not luces_y:
+            raise ValueError("Debe haber al menos una luz en X e Y.")
+
+        self.luces_x    = luces_x        # luces centro a centro (m)
+        self.luces_y    = luces_y
+        self.dim_apoyo_x = dim_apoyo_x   # dimensión de apoyo en X (m)
+        self.dim_apoyo_y = dim_apoyo_y   # dimensión de apoyo en Y (m)
+
+        # Calcular luces libres (ln = l - dim_apoyo)
+        self.ln_x = [lx - dim_apoyo_x for lx in luces_x]
+        self.ln_y = [ly - dim_apoyo_y for ly in luces_y]
+
+        # Número de vanos y paneles
+        self.n_vanos_x = len(luces_x)
+        self.n_vanos_y = len(luces_y)
+        self.n_paneles = self.n_vanos_x * self.n_vanos_y
+
+        # Ejes de columnas (posiciones acumuladas, empezando en 0)
+        self.ejes_x = self._acumular(luces_x)
+        self.ejes_y = self._acumular(luces_y)
+
+    @staticmethod
+    def _acumular(lista: list) -> list:
+        """Convierte lista de luces en posiciones acumuladas. Ej: [5,6] → [0, 5, 11]"""
+        pos, acum = [0.0], 0.0
+        for v in lista:
+            acum += v
+            pos.append(round(acum, 4))
+        return pos
+
+    def franjas_columna(self) -> list:
+        """
+        Calcula el ancho de la franja de columna para cada vano.
+
+        Regla ACI §8.4.1.5:
+        Ancho de franja de columna = min(l1, l2) / 2
+        donde l1 = luz en dirección del análisis, l2 = luz transversal.
+
+        Retorna lista de dicts con info de cada franja.
+        """
+        franjas = []
+        for i, (lx, ln_xi) in enumerate(zip(self.luces_x, self.ln_x)):
+            for j, (ly, ln_yj) in enumerate(zip(self.luces_y, self.ln_y)):
+                # Franja de columna en X (análisis en dirección X)
+                ancho_fc_x = min(lx, ly) / 2.0
+                # Franja de columna en Y (análisis en dirección Y)
+                ancho_fc_y = min(ly, lx) / 2.0
+
+                franjas.append({
+                    "panel"       : f"P({i+1},{j+1})",
+                    "i_x"         : i,
+                    "i_y"         : j,
+                    "l1_x"        : lx,         # luz c-c en X
+                    "l2_x"        : ly,          # luz transversal a X
+                    "ln_x"        : ln_xi,       # luz libre en X
+                    "ln_y"        : ln_yj,       # luz libre en Y
+                    "ancho_fc_x_m": round(ancho_fc_x, 3),  # franja col. dir X
+                    "ancho_fc_y_m": round(ancho_fc_y, 3),  # franja col. dir Y
+                    "ancho_fm_x_m": round(ly - ancho_fc_x, 3),  # franja media
+                    "ancho_fm_y_m": round(lx - ancho_fc_y, 3),
+                })
+        return franjas
+
+    def resumen(self) -> str:
+        """Imprime la grilla de análisis completa."""
+        linea = "─" * 70
+        txt  = f"\n{linea}\n"
+        txt += f"  GRILLA DE ANÁLISIS\n"
+        txt += f"  Vanos X: {self.n_vanos_x}   Vanos Y: {self.n_vanos_y}   "
+        txt += f"Total paneles: {self.n_paneles}\n"
+        txt += f"{linea}\n"
+        txt += f"  Ejes X (m): {[round(e,2) for e in self.ejes_x]}\n"
+        txt += f"  Ejes Y (m): {[round(e,2) for e in self.ejes_y]}\n"
+        txt += f"  Luces libres ln_x (m): {[round(v,3) for v in self.ln_x]}\n"
+        txt += f"  Luces libres ln_y (m): {[round(v,3) for v in self.ln_y]}\n"
+        txt += f"{linea}\n"
+        txt += f"  {'Panel':<10} {'fc_x(m)':<10} {'fc_y(m)':<10} "
+        txt += f"{'fm_x(m)':<10} {'fm_y(m)':<10}\n"
+        txt += f"  {'─'*8:<10} {'─'*7:<10} {'─'*7:<10} {'─'*7:<10} {'─'*7:<10}\n"
+        for f in self.franjas_columna():
+            txt += (f"  {f['panel']:<10} {f['ancho_fc_x_m']:<10} "
+                    f"{f['ancho_fc_y_m']:<10} {f['ancho_fm_x_m']:<10} "
+                    f"{f['ancho_fm_y_m']:<10}\n")
+        txt += f"{linea}\n"
+        return txt
+
+
+# ==============================================================================
+# BLOQUE PRINCIPAL — Ejemplo de uso (esto es lo que corres en Jupyter)
+# ==============================================================================
+if __name__ == "__main__":
+
+    print("=" * 55)
+    print("  EJEMPLO 1 — Panel simple con αfm = 1.5")
+    print("=" * 55)
+
+    # Paso 1: Crear el panel
+    panel_A = Panel(
+        ln_x    = 5.0,    # luz libre X = 5 metros
+        ln_y    = 4.0,    # luz libre Y = 4 metros
+        fy      = 420,    # acero grado 60 (MPa)
+        alfa_fm = 1.5,    # vigas con rigidez intermedia
+        nombre  = "Panel A"
+    )
+
+    # Paso 2: Calcular espesor mínimo
+    calc_A = EspesorMinimo(panel_A)
+    print(calc_A.reporte())
+
+    # ── ── ── ── ── ── ── ── ── ── ── ── ──
+
+    print("=" * 55)
+    print("  EJEMPLO 2 — Panel con αfm alto (vigas rígidas)")
+    print("=" * 55)
+
+    panel_B = Panel(
+        ln_x    = 6.0,
+        ln_y    = 5.0,
+        fy      = 420,
+        alfa_fm = 2.5,    # vigas muy rígidas → Caso 3
+        nombre  = "Panel B"
+    )
+    calc_B = EspesorMinimo(panel_B)
+    print(calc_B.reporte())
+
+    # ── ── ── ── ── ── ── ── ── ── ── ── ──
+
+    print("=" * 55)
+    print("  EJEMPLO 3 — Grilla de losa 2x2 vanos")
+    print("=" * 55)
+
+    # Losa con 2 vanos en X y 2 vanos en Y
+    grilla = GrillaAnalisis(
+        luces_x     = [5.0, 6.0],      # dos vanos: 5m y 6m en X
+        luces_y     = [4.0, 5.0],      # dos vanos: 4m y 5m en Y
+        dim_apoyo_x = 0.40,            # columnas de 40x40 cm
+        dim_apoyo_y = 0.40,
+    )
+    print(grilla.resumen())
+
+    # Calcular espesor para cada panel de la grilla
+    print("  ESPESOR MÍNIMO POR PANEL:")
+    alfa_fm_grilla = 1.8   # mismo αfm para todos (después lo calculamos por panel)
+    for f in grilla.franjas_columna():
+        p = Panel(
+            ln_x    = f["ln_x"],
+            ln_y    = f["ln_y"],
+            fy      = 420,
+            alfa_fm = alfa_fm_grilla,
+            nombre  = f["panel"]
+        )
+        r = EspesorMinimo(p).calcular()
+        print(f"  {f['panel']}: h = {r['h_calc_mm']} mm → adoptado {r['h_adoptado_mm']} mm  [{r['caso_aci']}]")
